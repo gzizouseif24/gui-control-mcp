@@ -1,0 +1,24 @@
+{
+  "_comment": "Regexes (case-insensitive) matched against the clicked/focused element's name, its nearest named parent, and the top-level window title. Matching actions are BLOCKED unless the tool is re-called with confirmed=true after the user said yes. EN / FR / DE, since TIA and WinCC may run in any of them.",
+  "categories": {
+    "plc_write": [
+      "download", "upload", "load to device", "load preview", "\\bcharg(er|ement)", "t[ée]l[ée]charg", "\\bladen\\b", "\\bladen in", "hochladen",
+      "online", "en ligne",
+      "start cpu", "stop cpu", "d[ée]marrer la cpu", "arr[êe]ter la cpu", "\\brun mode\\b", "mode run", "memory reset", "effacement g[ée]n[ée]ral", "url[öo]schen",
+      "firmware", "reset to factory", "r[ée]initialis", "werkseinstellung",
+      "activat", "activer", "aktivier"
+    ],
+    "destructive": [
+      "delete", "supprim", "effacer", "l[öo]schen", "\\bremove\\b", "\\bcut\\b", "couper", "ausschneiden",
+      "overwrite", "[ée]craser", "[üu]berschreib"
+    ],
+    "close": [
+      "\\bclose\\b", "\\bfermer\\b", "schlie[ßs]en", "beenden", "\\bexit\\b", "quitter"
+    ]
+  },
+  "keys": {
+    "plc_write": ["ctrl+l", "ctrl+k"],
+    "destructive": ["delete", "shift+delete", "ctrl+x", "ctrl+delete"],
+    "close": ["alt+f4", "ctrl+f4", "ctrl+w"]
+  }
+}
