@@ -1,20 +1,22 @@
-"""Offsets, WinCC mapping, export parsing and audit, without TIA or WinCC running.
+﻿"""Offsets, WinCC mapping, export parsing and audit, without TIA or WinCC running.
 
     .venv\\Scripts\\python.exe -m unittest tests.test_model -v   (from C:\\GUI-Control-MCP)
 
 DB_HMI below is the block as the TIA V18 editor showed it on 2026-12-05 (standard access).
-UDT_pump's members are ASSUMED (6 Bools, named like the WinCC tags P1_Start..P1_Fault)
-until the Openness reader provides the real definition.
+UDT_pump's members are the real ones from the Openness export (tests/fixtures/tia_export_2026-12-06),
+which RealExport also loads end to end.
 """
 import unittest
 from pathlib import Path
 
 from gui_mcp.audit import compare, to_markdown
+from gui_mcp.tia_model import model_from_export
 from gui_mcp.model import Member, layout, leaves, parse_wincc_address, plc_from_json, wincc_address
 from gui_mcp.wincc_tags import load_export
 
 FIXTURE = Path(__file__).parent / "fixtures" / "wincc_export_2026-12-05.txt"
-UDT_PUMP = [{"name": n, "datatype": "Bool"} for n in ("Start", "Stop", "Reset", "SimFault", "Running", "Fault")]
+TIA_FIXTURE = Path(__file__).parent / "fixtures" / "tia_export_2026-12-06"
+UDT_PUMP = [{"name": n, "datatype": "Bool"} for n in ("Start", "Stop", "Reset", "Sim_Fault", "Running", "Fault")]
 DB_HMI = {"name": "DB_HMI", "kind": "GlobalDB", "number": 1, "optimized": False, "members": [
     {"name": "P1", "datatype": '"UDT_pump"'}, {"name": "P2", "datatype": '"UDT_pump"'},
     {"name": "P3", "datatype": '"UDT_pump"'}, {"name": "Level", "datatype": "Real"},
@@ -77,6 +79,21 @@ class Audit(unittest.TestCase):
         self.assertEqual(by_var["DB_HMI.P2.Start"].match, "missing")
         self.assertEqual(by_var["DB_HMI.Level"].match, "missing")
         self.assertIn("| DB_HMI.P1.Start | 0.0 | P1_Start | DB1,D0.0 | yes |", to_markdown(rows))
+
+
+class RealExport(unittest.TestCase):
+    def test_openness_export(self):
+        raw = model_from_export(TIA_FIXTURE)
+        self.assertEqual(raw[0]["addresses"], ["192.168.0.1"])
+        plc = plc_from_json(raw[0])
+        kinds = sorted(f"{b.kind}{b.number}" for b in plc.blocks)
+        self.assertEqual(kinds, ["DB1", "DB2", "DB3", "DB4", "DB5", "FB1", "FB2", "FC1", "FC2", "FC3", "OB1", "OB30"])
+        db = plc.block("DB_HMI")
+        self.assertFalse(db.optimized)
+        self.assertTrue(all(b.optimized for b in plc.blocks if b.name != "DB_HMI"))
+        got = {p: m.offset_text() for p, m in leaves(db.members)}
+        self.assertEqual(len(got), 25)
+        self.assertEqual((got["P3.Sim_Fault"], got["Level"], got["Alarm_Word"]), ("4.3", "6.0", "14.0"))
 
 
 if __name__ == "__main__":

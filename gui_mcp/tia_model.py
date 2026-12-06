@@ -62,16 +62,25 @@ def parse_interface(xml_path: str | Path) -> list[dict]:
 
 def model_from_export(out_dir: str | Path) -> list[dict]:
     """index.json + XML -> list of PLC dicts in the shape model.plc_from_json expects."""
-    index = json.loads((Path(out_dir) / "index.json").read_text(encoding="utf-8-sig"))
+    out_dir = Path(out_dir)
+    index = json.loads((out_dir / "index.json").read_text(encoding="utf-8-sig"))
+
+    def xml_of(entry: dict) -> Path | None:
+        # Paths in index.json are absolute; fall back to xml/<file> so a copied export still loads.
+        if not entry.get("xml"):
+            return None
+        p = Path(entry["xml"])
+        return p if p.exists() else out_dir / "xml" / p.name
+
     plcs = []
     for p in index["plcs"]:
-        udts = [{"name": u["name"], "members": parse_interface(u["xml"]) if u.get("xml") else [],
+        udts = [{"name": u["name"], "members": parse_interface(xml_of(u)) if xml_of(u) else [],
                  "export_error": u.get("export_error")} for u in p.get("udts", [])]
         blocks = []
         for b in p.get("blocks", []):
             b = dict(b)
-            if b.get("xml"):
-                b["members"] = parse_interface(b["xml"])
+            if xml_of(b):
+                b["members"] = parse_interface(xml_of(b))
             blocks.append(b)
         plcs.append({"name": p["name"], "device": p.get("device"), "addresses": p.get("addresses", []),
                      "blocks": blocks, "udts": udts})
