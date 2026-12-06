@@ -1,0 +1,18 @@
+{
+  "_comment": "Process picture for the tank-filling machine (Projet-vame). Equipment and bindings derived from the PLC code: FC_Auto_Call / FB_Auto (sequence, 80/20 % setpoints), FC_Valve_Alarms (valve output, Alarm_Word bits). Bindings are PLC paths in the DB (resolved to WinCC tags through the audit), or 'wincc:<tag>' for tags outside the DB.",
+  "screen": "GEN_TankFiller.pdl",
+  "db": "DB_HMI",
+  "title": "Tank filler - process overview (generated from TIA)",
+  "tank": {"name": "T1 Mixing tank", "level": "Level", "unit": "%",
+           "marks": [[95, "HH 95 %"], [80, "H 80 % (stop filling)"], [20, "L 20 % (refill)"], [5, "LL 5 %"]],
+           "agitator_step_tag": "Step", "agitator_on_step": 2},
+  "pumps": [
+    {"name": "P1", "struct": "P1"},
+    {"name": "P2", "struct": "P2"},
+    {"name": "P3", "struct": "P3"}
+  ],
+  "valve": {"name": "V1 drain valve (Q0.3)", "state": "wincc:Valve_Out", "manual_cmd": "valve_cmd"},
+  "mode": {"auto": "Auto_Mode", "auto_pumps": "Auto_Pumps", "auto_valve": "Auto_Valve"},
+  "sequence": {"tag": "Step", "states": ["Idle", "Filling", "Mixing", "Draining"]},
+  "alarms": {"tag": "Alarm_Word", "bits": ["High level (>= 95 %)", "Low level (<= 5 %)", "P1 fault", "P2 fault", "P3 fault"]}
+}

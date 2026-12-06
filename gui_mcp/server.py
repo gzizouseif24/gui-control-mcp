@@ -667,12 +667,15 @@ def audit_compare(db_names: list[str] | None = None) -> str:
 
 
 @tool
-def wincc_plan(db_name: str = "DB_HMI", connection: str = "") -> str:
-    """Dry run: plan the WinCC tags and the GEN_ screen for one standard-access DB. Changes nothing.
+def wincc_plan(db_name: str = "DB_HMI", connection: str = "", mimic: str = "") -> str:
+    """Dry run: plan the WinCC tags and a GEN_ screen for one standard-access DB. Changes nothing.
 
+    mimic: empty -> template grid screen (GEN_<db>.pdl). A name from the mimics/ folder (e.g.
+    "tank_filler") -> process picture (tank, pumps, pipes, valve, live level, sequence, alarms)
+    with the bindings from that file, resolved to the WinCC tags the audit matched.
     Returns a plan_id and a summary; show the summary to the user before wincc_apply.
     """
-    from .generate import plan_screen, plan_tags, summarize
+    from .generate import load_mimic, plan_mimic, plan_screen, plan_tags, summarize
     plc, tags = _need("plc", "tia_read_model"), _need("wincc", "wincc_read_tags")
     block = plc.block(db_name)
     if block is None or block.kind != "DB":
@@ -680,7 +683,14 @@ def wincc_plan(db_name: str = "DB_HMI", connection: str = "") -> str:
     if block.optimized:
         raise ToolError(f"{db_name} uses optimized access: WinCC's S7 Protocol Suite needs absolute addresses.")
     conn = connection or (tags.connections[0].name if tags.connections else "")
-    plan = {"db": db_name, "ops": plan_tags(block, tags, conn) + [plan_screen(block, tags)]}
+    if mimic:
+        spec = load_mimic(mimic)
+        if spec.get("db", db_name) != db_name:
+            raise ToolError(f"mimic {mimic!r} is for {spec['db']}, not {db_name}")
+        screen = plan_mimic(block, tags, spec)
+    else:
+        screen = plan_screen(block, tags)
+    plan = {"db": db_name, "ops": plan_tags(block, tags, conn) + [screen]}
     plan_id = f"p{next(_ids)}"
     _state["plans"][plan_id] = plan
     PLAN_DIR.mkdir(parents=True, exist_ok=True)
