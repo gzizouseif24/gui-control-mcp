@@ -16,6 +16,10 @@
       "\\bclose\\b", "\\bfermer\\b", "schlie[ßs]en", "beenden", "\\bexit\\b", "quitter"
     ]
   },
+  "write_project_patterns": {
+    "_comment": "Generator write tools (wincc_apply) only touch a project whose real folder (share resolved) matches one of these regexes.",
+    "allow": ["\\\\[^\\\\]*_AUDIT_COPY_[^\\\\]*\\\\", "\\\\[^\\\\]*_WORK_[^\\\\]*\\\\"]
+  },
   "keys": {
     "plc_write": ["ctrl+l", "ctrl+k"],
     "destructive": ["delete", "shift+delete", "ctrl+x", "ctrl+delete"],

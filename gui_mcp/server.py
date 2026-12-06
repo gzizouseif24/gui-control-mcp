@@ -18,6 +18,7 @@ import functools
 import io
 import itertools
 import json
+from pathlib import Path
 import time
 
 # Must be set before any window coordinates are read, so that UIA rectangles,
@@ -591,6 +592,137 @@ def press_keys(keys: list[str], confirmed: bool = False) -> str:
         time.sleep(0.05)
     log_action("press_keys", window=window, target=target, keys=keys, **_outcome(worst))
     return f"Pressed {keys} in {window!r}"
+
+
+# ---------------------------------------------------------------- TIA -> WinCC pipeline tools
+
+_state: dict = {"plc": None, "tia_project": None, "wincc": None, "plans": {}}
+PLAN_DIR = ROOT / "logs" / "plans"
+
+
+def _need(key: str, hint: str):
+    if _state[key] is None:
+        raise ToolError(f"No {key} loaded yet: call {hint} first.")
+    return _state[key]
+
+
+def _wincc_project_dir() -> Path:
+    """Real folder of the project open in WinCC (resolves the WinCC_Project_* share)."""
+    import win32com.client as wc
+    import win32net
+    name = str(wc.Dispatch("Grafexe.Application").ProjectName)
+    if name.startswith("\\\\"):
+        share = name.split("\\")[3]
+        return Path(win32net.NetShareGetInfo(None, share, 2)["path"])
+    return Path(name).parent
+
+
+@tool
+def tia_read_model(project_path: str, out_dir: str = "") -> str:
+    """Read a TIA Portal V18 project through Openness (read-only, no TIA window, ~2 min).
+
+    Opens the .ap18 (it must not be open in TIA), lists blocks, memory layout and PLC IPs,
+    exports DBs/UDTs, computes standard-access offsets. Result is kept for audit/plan tools.
+    """
+    from .model import leaves
+    from .tia_model import read_project
+    out = Path(out_dir) if out_dir else Path(project_path).parent.parent / "_tia_export"
+    plcs, raw = read_project(project_path, out)
+    plc = plcs[0]
+    _state.update(plc=plc, tia_project=project_path, plans={})
+    lines = [f"PLC {plc.name} (IP {', '.join(raw[0].get('addresses') or ['?'])}), export in {out}"]
+    for b in sorted(plc.blocks, key=lambda b: (b.kind, b.number or 0)):
+        access = "" if b.optimized is None else (" optimized" if b.optimized else " STANDARD access")
+        n_vars = f", {sum(1 for _ in leaves(b.members))} variables" if b.members and b.kind == "DB" else ""
+        lines.append(f"  {b.kind}{b.number} {b.name} [{b.language}]{access}{n_vars}")
+    log_action("tia_read_model", target=project_path, blocks=len(plc.blocks))
+    return "\n".join(lines)
+
+
+@tool
+def wincc_read_tags() -> str:
+    """Read connections, groups and tags of the project open in WinCC (Configuration Studio COM).
+
+    Read-only; shows the Configuration Studio window. Result is kept for audit/plan tools.
+    """
+    from .wincc_tags import read_live
+    db = read_live()
+    _state.update(wincc=db, plans={})
+    conns = "; ".join(f"{c.name} ({c.channel}, {c.unit}) {c.s7_params()}" for c in db.connections)
+    log_action("wincc_read_tags", count=len(db.tags))
+    return (f"Connections: {conns}\nGroups: {db.groups}\n{len(db.tags)} tags:\n" +
+            "\n".join(f"  {t.group}/{t.name}: {t.type} @ {t.address}" for t in db.tags))
+
+
+@tool
+def audit_compare(db_names: list[str] | None = None) -> str:
+    """Compare PLC variables (standard-access DBs) with WinCC tags: markdown table + counts."""
+    from .audit import compare, to_markdown
+    rows = compare(_need("plc", "tia_read_model"), _need("wincc", "wincc_read_tags"), db_names)
+    counts: dict[str, int] = {}
+    for r in rows:
+        counts[r.match] = counts.get(r.match, 0) + 1
+    log_action("audit_compare", counts=counts)
+    return f"{counts}\n\n{to_markdown(rows)}"
+
+
+@tool
+def wincc_plan(db_name: str = "DB_HMI", connection: str = "") -> str:
+    """Dry run: plan the WinCC tags and the GEN_ screen for one standard-access DB. Changes nothing.
+
+    Returns a plan_id and a summary; show the summary to the user before wincc_apply.
+    """
+    from .generate import plan_screen, plan_tags, summarize
+    plc, tags = _need("plc", "tia_read_model"), _need("wincc", "wincc_read_tags")
+    block = plc.block(db_name)
+    if block is None or block.kind != "DB":
+        raise ToolError(f"No DB named {db_name!r}")
+    if block.optimized:
+        raise ToolError(f"{db_name} uses optimized access: WinCC's S7 Protocol Suite needs absolute addresses.")
+    conn = connection or (tags.connections[0].name if tags.connections else "")
+    plan = {"db": db_name, "ops": plan_tags(block, tags, conn) + [plan_screen(block, tags)]}
+    plan_id = f"p{next(_ids)}"
+    _state["plans"][plan_id] = plan
+    PLAN_DIR.mkdir(parents=True, exist_ok=True)
+    (PLAN_DIR / f"{now_stamp()}_{plan_id}.json").write_text(json.dumps(plan, indent=1), encoding="utf-8")
+    log_action("wincc_plan", target=db_name, plan=plan_id, ops=len(plan["ops"]))
+    return f"plan_id={plan_id}\n{summarize(plan)}"
+
+
+@tool
+def wincc_apply(plan_id: str, confirmed: bool = False) -> str:
+    """Apply a plan from wincc_plan to the project open in WinCC. WRITES to the WinCC project.
+
+    Only on working copies (guard_rules.json write_project_patterns). Without confirmed=true it
+    answers BLOCKED with what it would do: show that to the user, and only after their explicit
+    yes repeat with confirmed=true. Backs up the screens (GraCS) first. Tag creation is not
+    automated yet: missing tags are listed in the result, not created.
+    """
+    from .generate import apply_screen, backup, summarize
+    from .guard import project_writable
+    plan = _state["plans"].get(plan_id)
+    if plan is None:
+        raise ToolError(f"Unknown plan_id {plan_id!r}: run wincc_plan again (plans are per session).")
+    project_dir = _wincc_project_dir()
+    ok, why = project_writable(str(project_dir))
+    if not ok:
+        log_action("wincc_apply", target=str(project_dir), outcome="refused", reason=why)
+        return f"REFUSED: {why}"
+    if not confirmed:
+        log_action("wincc_apply", target=str(project_dir), outcome="blocked", plan=plan_id)
+        return (f"BLOCKED (project_write): would change WinCC project {project_dir}:\n{summarize(plan)}\n"
+                "Ask the user; only after they say yes, repeat with confirmed=true.")
+    bak = backup(project_dir)
+    results = [f"backup: {bak}"]
+    missing = [op for op in plan["ops"] if op["op"] == "create_tag"]
+    if missing:
+        results.append(f"{len(missing)} tags NOT created (automatic tag creation not implemented yet): "
+                       + ", ".join(op["name"] for op in missing))
+    for op in plan["ops"]:
+        if op["op"] == "write_screen":
+            results.append(apply_screen(op, project_dir))
+    log_action("wincc_apply", target=str(project_dir), plan=plan_id, outcome="confirmed", results=results)
+    return "\n".join(results)
 
 
 def main() -> None:

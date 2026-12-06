@@ -1,0 +1,16 @@
+{
+  "_comment": "How the generator turns PLC variables into WinCC objects. Widget rules: regex on the member name (case-insensitive) + datatype ('*' = any); first match wins. Colors are WinCC BGR integers (0x00BBGGRR).",
+  "screen_prefix": "GEN_",
+  "screen": {"width": 1280, "height": 800, "margin": 20, "title_height": 40},
+  "frame": {"width": 300, "row_height": 32, "label_width": 130, "gap": 20, "header_height": 30, "columns": 3},
+  "colors": {"on": 51200, "off": 8421504, "fault": 220, "frame": 15790320},
+  "widgets": [
+    {"match": "^(start|stop|reset)$", "datatype": "Bool", "widget": "push_button"},
+    {"match": "(^sim|cmd$|^auto_)",   "datatype": "Bool", "widget": "toggle_button"},
+    {"match": "fault",                "datatype": "Bool", "widget": "lamp", "on_color": "fault"},
+    {"match": ".*",                   "datatype": "Bool", "widget": "lamp"},
+    {"match": ".*",                   "datatype": "Real", "widget": "value_bar", "format": "0.00", "min": 0, "max": 100},
+    {"match": ".*",                   "datatype": "*",    "widget": "value"}
+  ],
+  "new_tag_group": "Process"
+}

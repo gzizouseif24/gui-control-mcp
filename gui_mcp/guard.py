@@ -59,6 +59,17 @@ def check_texts(texts: list[str | None]) -> Verdict:
     return Verdict(True)
 
 
+def project_writable(project_dir: str) -> tuple[bool, str]:
+    """May generator tools write to this project folder? Only copies (see write_project_patterns)."""
+    patterns = _rules().get("write_project_patterns", {}).get("allow", [])
+    path = str(project_dir).rstrip("\\") + "\\"
+    for pat in patterns:
+        if re.search(pat, path, re.IGNORECASE):
+            return True, pat
+    return False, (f"{project_dir} is not a working copy (allowed folder patterns: {patterns}). "
+                   "Copy the project into a *_AUDIT_COPY_* or *_WORK_* folder and open the copy.")
+
+
 def check_combo(combo: str) -> Verdict:
     norm = normalize_combo(combo)
     for category, combos in _rules()["keys"].items():
