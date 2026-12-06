@@ -38,3 +38,22 @@ set PYTHONPATH=C:\GUI-Control-MCP
 .venv\Scripts\python.exe tests\smoke_background.py
 .venv\Scripts\python.exe tests\smoke_errors.py
 ```
+
+## Setup on another machine / account
+
+Requirements: Windows, Python 3.12+ (64-bit), git. For the TIA side: TIA Portal V18 with Openness,
+and the Windows user in the group "Siemens TIA Openness" (sign out and in after adding). For the
+WinCC side: WinCC Classic 7.4 on the same machine.
+
+```powershell
+git clone <repo-url> C:\GUI-Control-MCP
+cd C:\GUI-Control-MCP
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+powershell -ExecutionPolicy Bypass -File tia_reader\build.ps1     # builds tia_reader\bin\TiaReader.exe
+claude mcp add --scope user gui-control -- C:\GUI-Control-MCP\.venv\Scripts\python.exe -m gui_mcp.server
+```
+
+Then restart Claude Code (or `/mcp` → reconnect) and check `/mcp` lists **gui-control**.
+Not in git (machine-local): `.venv/`, `logs/`, `backups/`, `tia_reader/bin/`.
+Safety rules live in `guard_rules.json` (generator writes only to `*_AUDIT_COPY_*` / `*_WORK_*` project folders).

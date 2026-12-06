@@ -5,3 +5,4 @@ logs/
 *.bak-*
 tia_reader/bin/
 out/
+backups/

@@ -1,0 +1,7 @@
+mcp==2.3.0
+pywin32==312
+pywinauto==0.6.9
+comtypes==1.5.0
+mss==10.2.0
+pillow==13.0.0
+psutil==7.2.2
