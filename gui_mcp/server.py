@@ -687,10 +687,10 @@ def wincc_plan(db_name: str = "DB_HMI", connection: str = "", mimic: str = "") -
         spec = load_mimic(mimic)
         if spec.get("db", db_name) != db_name:
             raise ToolError(f"mimic {mimic!r} is for {spec['db']}, not {db_name}")
-        screen = plan_mimic(block, tags, spec)
+        screens = plan_mimic(block, tags, spec)
     else:
-        screen = plan_screen(block, tags)
-    plan = {"db": db_name, "ops": plan_tags(block, tags, conn) + [screen]}
+        screens = [plan_screen(block, tags)]
+    plan = {"db": db_name, "ops": plan_tags(block, tags, conn) + screens}
     plan_id = f"p{next(_ids)}"
     _state["plans"][plan_id] = plan
     PLAN_DIR.mkdir(parents=True, exist_ok=True)

@@ -203,6 +203,18 @@ def _grafexe():
     return app
 
 
+def _paste_symbol(app, doc, lib_path: str):
+    item = app.SymbolLibraries.Item(1).GetItemByPath(lib_path)     # Global Library
+    n0 = doc.HMIObjects.Count
+    item.CopyToClipboard()
+    doc.PasteClipboard()
+    for _ in range(20):
+        if doc.HMIObjects.Count > n0:
+            return doc.HMIObjects.Item(doc.HMIObjects.Count)
+        time.sleep(0.1)
+    raise RuntimeError(f"pasting library symbol {lib_path} failed")
+
+
 def apply_screen(op: dict, project_dir: Path, prefix: str = "GEN_") -> str:
     if not op["screen"].startswith(prefix):
         raise ValueError(f"refusing to write {op['screen']!r}: not a generated ({prefix}) screen")
@@ -219,8 +231,19 @@ def apply_screen(op: dict, project_dir: Path, prefix: str = "GEN_") -> str:
     doc.Width, doc.Height = op["width"], op["height"]
     problems = []
     for o in op["objects"]:
-        obj = doc.HMIObjects.AddHMIObject(o["name"], o["type"])
-        obj.Left, obj.Top, obj.Width, obj.Height = o["left"], o["top"], o["width"], o["height"]
+        if o["type"] == "LIB":                   # symbol from the Global Library (via the clipboard)
+            obj = _paste_symbol(app, doc, o["lib_path"])
+            obj.ObjectName = o["name"]
+        else:
+            obj = doc.HMIObjects.AddHMIObject(o["name"], o["type"])
+        for k in ("left", "top", "width", "height"):
+            obj.Properties.Item(k.capitalize()).value = o[k]
+        if o.get("flat"):                         # no global colour scheme / gradient: plain flat fill
+            for k, v in (("GlobalColorScheme", False), ("GlobalShadow", False)):
+                try:
+                    obj.Properties.Item(k).value = v
+                except Exception:
+                    pass
         for k, v in (o.get("props") or {}).items():
             try:
                 obj.Properties.Item(k).value = v
@@ -280,17 +303,32 @@ def _apply_dynamics(obj, o: dict) -> None:
 
 
 # ------------------------------------------------------------------ process picture (mimic)
+#
+# Style "grey industrial" (high-performance HMI): grey background and equipment from WinCC's
+# Global Library, colour only for state (green running, red fault, blue liquid, amber active
+# step). Operator commands live in small reusable popups opened by clicking the equipment, so
+# the overview stays clean. Popups get their tags through the picture window's tag prefix.
 
 MIMIC_DIR = ROOT / "mimics"
 
-# WinCC colours are COM RGB ints: r + 256*g + 65536*b
-def _rgb(r: int, g: int, b: int) -> int:
+
+def _rgb(r: int, g: int, b: int) -> int:          # WinCC colours: r + 256*g + 65536*b
     return r + 256 * g + 65536 * b
 
-C = {"grey": _rgb(128, 128, 128), "green": _rgb(0, 200, 0), "red": _rgb(220, 0, 0), "water": _rgb(30, 120, 220),
-     "pipe_off": _rgb(150, 150, 150), "shell": _rgb(235, 235, 235), "panel": _rgb(240, 240, 240),
-     "white": _rgb(255, 255, 255), "dark": _rgb(60, 60, 60), "amber": _rgb(255, 170, 0)}
-TRANSPARENT = 65536          # FillStyle for "no fill"
+
+C = {"bg": _rgb(200, 200, 200), "card": _rgb(214, 214, 214), "edge": _rgb(165, 165, 165),
+     "header": _rgb(70, 70, 70), "text": _rgb(30, 30, 30), "dim": _rgb(110, 110, 110), "white": _rgb(255, 255, 255),
+     "equip": _rgb(150, 150, 150), "pipe": _rgb(125, 125, 125), "water": _rgb(70, 130, 190),
+     "green": _rgb(40, 170, 60), "red": _rgb(210, 30, 30), "amber": _rgb(240, 170, 0)}
+TRANSPARENT = 65536           # FillStyle "no fill" (text, rectangles); needs GlobalColorScheme off.
+                              # Verified in 7.4: 131072 draws a hatch, the global scheme a white box.
+TINT = 2                      # FillColorMode of Siemens HMI symbols: shaded recolour (verified)
+LIB = {                       # Global Library paths (internal names), Siemens HMI Symbol Library 1.4.1
+    "tank": r"\Folder1\Folder49\Object2",       # Tank 2, steel
+    "pump": r"\Folder1\Folder44\Object5",       # Centrifugal pump 1
+    "valve": r"\Folder1\Folder51\Object19",     # Hand valve - horizontal
+    "mixer": r"\Folder1\Folder34\Object8",      # Simple mixer
+}
 
 
 def load_mimic(name_or_path: str) -> dict:
@@ -300,53 +338,78 @@ def load_mimic(name_or_path: str) -> dict:
     return json.loads(p.read_text(encoding="utf-8-sig"))
 
 
-def _text(name, x, y, w, h, text, size=11, bold=False, **extra):
-    return _obj(name, "HMIStaticText", x, y, w, h,
-                props={"Text": text, "FontSize": size, "FontBold": bold, "FillStyle": TRANSPARENT, "BorderWidth": 0},
-                **extra)
+def _text(name, x, y, w, h, text, size=11, bold=False, color=None, center=False, **extra):
+    props = {"Text": text, "FontSize": size, "FontBold": bold, "FillStyle": TRANSPARENT, "BorderWidth": 0,
+             "ForeColor": color if color is not None else C["text"], "FontName": "Arial"}
+    if center:
+        props.update({"AlignmentLeft": 1, "AlignmentTop": 1})
+    return _obj(name, "HMIStaticText", x, y, w, h, flat=True, props=props, **extra)
 
 
-def _pipe(name, pts, color_dyn: dict | None = None, width=8):
+def _rect(name, x, y, w, h, back, edge=None, **extra):
+    return _obj(name, "HMIRectangle", x, y, w, h, flat=True,
+                props={"BackColor": back, "BorderColor": edge if edge is not None else back,
+                       "BorderWidth": 1 if edge is not None else 0}, **extra)
+
+
+def _card(name, x, y, w, h, title):
+    return [_rect(name + "_card", x, y, w, h, C["card"], C["edge"]),
+            _text(name + "_hdr", x + 12, y + 8, w - 24, 22, title, 12, True)]
+
+
+def _pipe(name, pts, flow_tag_expr: str | None = None):
     xs, ys = [p[0] for p in pts], [p[1] for p in pts]
     o = _obj(name, "HMITubePolyline", min(xs), min(ys), max(xs) - min(xs) or 1, max(ys) - min(ys) or 1,
-             props={"BorderWidth": width, "BorderColor": C["pipe_off"]}, points=[list(p) for p in pts])
-    if color_dyn:
-        o.update(color_dyn)
+             props={"BorderWidth": 10, "BorderColor": C["pipe"]}, points=[list(p) for p in pts])
+    if flow_tag_expr:
+        o["analog_color"] = {"prop": "BorderColor", "expr": flow_tag_expr, "ranges": [[0, C["pipe"]]], "else": C["water"]}
     return o
 
 
-def _line(name, pts, color, width=2, **extra):
-    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-    return _obj(name, "HMIPolyLine", min(xs), min(ys), max(xs) - min(xs) or 1, max(ys) - min(ys) or 1,
-                props={"BorderWidth": width, "BorderColor": color}, points=[list(p) for p in pts], **extra)
+def _symbol(name, key, x, y, w, h, **extra):
+    return _obj(name, "LIB", x, y, w, h, lib_path=LIB[key],
+                props={"FillColorMode": TINT, "ForeColor": C["equip"], "BackColor": C["equip"]}, **extra)
 
 
-def _push(name, x, y, w, h, label, tag):
-    return _obj(name, "HMIButton", x, y, w, h, props={"Text": label},
-                events={"OnLButtonDown": f'HMIRuntime.Tags("{tag}").Write 1',
-                        "OnLButtonUp": f'HMIRuntime.Tags("{tag}").Write 0'})
+def _lamp(name, x, y, d, tag, on):
+    return _obj(name, "HMICircle", x, y, d, d, flat=True, props={"Radius": d // 2, "BorderColor": C["edge"]},
+                bool_color={"prop": "BackColor", "tag": tag, "on": on, "off": C["card"]})
 
 
-def _toggle(name, x, y, w, h, label, tag):
-    return [_obj(name + "_btn", "HMIButton", x, y, w - h - 6, h, props={"Text": label},
-                 events={"OnClick": f'Dim t : Set t = HMIRuntime.Tags("{tag}") : t.Read : t.Write Abs(Not CBool(t.Value))'}),
-            _lamp(name + "_lamp", x + w - h, y, h, tag)]
+def _hotspot(name, x, y, w, h, caption, picture, prefix, tip, at=(0, 0)):
+    """Invisible click area over a piece of equipment: opens the popup picture window."""
+    code = (f'Dim pw : Set pw = ScreenItems("GEN_TF_popup")\r\n'
+            f'pw.Visible = False\r\npw.Left = {at[0]} : pw.Top = {at[1]}\r\n'
+            f'pw.TagPrefix = "{prefix}"\r\npw.CaptionText = "{caption}"\r\n'
+            f'pw.PictureName = "{picture}"\r\npw.Visible = True')
+    return _obj(name, "HMIRectangle", x, y, w, h, flat=True,
+                props={"FillStyle": TRANSPARENT, "BorderWidth": 0, "ToolTipText": tip}, events={"OnClick": code})
 
 
-def _lamp(name, x, y, d, tag, on=None):
-    return _obj(name, "HMICircle", x, y, d, d, props={"Radius": d // 2},
-                bool_color={"prop": "BackColor", "tag": tag, "on": on or C["green"], "off": C["grey"]})
+def _write_code(rel_tag: str, value_code: str) -> str:
+    """VBS writing a tag of the popup, honouring the picture window's tag prefix.
+    Item.Parent = popup screen, its Parent = the picture window (TagPrefix). If the prefixed name
+    is not a tag (e.g. WinCC already applied the prefix) it falls back to the plain name."""
+    return ('Dim p, t : p = ""\r\nOn Error Resume Next\r\np = Item.Parent.Parent.TagPrefix\r\nOn Error GoTo 0\r\n'
+            f'Set t = HMIRuntime.Tags(p & "{rel_tag}") : t.Read\r\n'
+            f'If t.LastError <> 0 Then Set t = HMIRuntime.Tags("{rel_tag}") : t.Read\r\n'
+            f't.Write {value_code}')
 
 
-def _panel(name, x, y, w, h, title):
-    return [_obj(name + "_frame", "HMIRectangle", x, y, w, h, props={"BackColor": C["panel"]}),
-            _text(name + "_hdr", x + 10, y + 6, w - 20, 24, title, 13, True)]
+def _button(name, x, y, w, h, label, events):
+    return _obj(name, "HMIButton", x, y, w, h, props={"Text": label, "FontSize": 11}, events=events)
 
 
-def plan_mimic(block: Block, tags: WinccTagDb, spec: dict) -> dict:
-    """Process picture: pumps -> header -> tank (live level, agitator) -> drain valve, plus mode,
-    sequence and alarm panels. Layout is fixed for this machine type; bindings come from `spec`
-    (PLC member paths, resolved to the WinCC tags the audit matched)."""
+def _common_prefix(names: list[str]) -> str:
+    p = names[0]
+    for n in names[1:]:
+        while not n.startswith(p):
+            p = p[:-1]
+    return p
+
+
+def plan_mimic(block: Block, tags: WinccTagDb, spec: dict) -> list[dict]:
+    """Overview screen + pump popup + valve popup (three write_screen ops)."""
     names = tag_map(block, tags)
 
     def T(path: str) -> str:
@@ -356,108 +419,154 @@ def plan_mimic(block: Block, tags: WinccTagDb, spec: dict) -> dict:
             raise ValueError(f"mimic binds {path!r}, which is not a member of {block.name}")
         return names[path]
 
+    # pump tags: prefix per pump (P1_) + relative names shared by all pumps (Start, SimFault, ...)
+    members = ["Start", "Stop", "Reset", "Sim_Fault", "Running", "Fault"]
+    pumps = []
+    for pump in spec["pumps"]:
+        full = {m: T(f"{pump['struct']}.{m}") for m in members}
+        pfx = _common_prefix(list(full.values()))
+        pumps.append((pump, pfx, {m: t[len(pfx):] for m, t in full.items()}))
+    rel = pumps[0][2]
+    for pump, pfx, r in pumps:
+        if r != rel:
+            raise ValueError(f"pump {pump['name']} tags {r} do not follow the same pattern as {rel}: one popup cannot serve all pumps")
+
+    W, H = 1280, 800
     P = "GEN_TF_"
-    objs = [_text(P + "title", 20, 8, 1240, 34, spec["title"], 16, True)]
+    o = [_rect(P + "bg", 0, 0, W, H, C["bg"]),
+         _rect(P + "topbar", 0, 0, W, 44, C["header"]),
+         _text(P + "title", 16, 8, 700, 28, spec["title"], 15, True, C["white"])]
 
-    # ---- pumps (left), each: symbol + controls; discharge pipe to the header at x=380
-    pump_ys = [100, 280, 460]
-    run_tags = []
-    for (pump, y) in zip(spec["pumps"], pump_ys):
-        s, n = pump["struct"], P + _safe(pump["name"])
-        run, fault = T(f"{s}.Running"), T(f"{s}.Fault")
-        run_tags.append(run)
-        objs += _panel(n, 20, y - 10, 230, 150, pump["name"])
-        objs.append(_obj(n + "_body", "HMICircle", 110, y + 10, 56, 56, props={"Radius": 28, "BorderWidth": 2},
-                         analog_color={"prop": "BackColor", "expr": f"'{fault}'*2+'{run}'",
-                                       "ranges": [[0, C["grey"]], [1, C["green"]]], "else": C["red"]}))
-        objs.append(_line(n + "_sym", [(126, y + 24), (156, y + 38), (126, y + 52), (126, y + 24)], C["white"], 3))
-        objs.append(_pipe(n + "_pipe", [(166, y + 38), (380, y + 38)],
-                          {"bool_color": {"prop": "BorderColor", "tag": run, "on": C["water"], "off": C["pipe_off"]}}))
-        objs += [_push(n + "_start", 30, y + 76, 66, 24, "Start", T(f"{s}.Start")),
-                 _push(n + "_stop", 100, y + 76, 66, 24, "Stop", T(f"{s}.Stop")),
-                 _push(n + "_reset", 170, y + 76, 66, 24, "Reset", T(f"{s}.Reset"))]
-        objs += _toggle(n + "_sim", 30, y + 106, 206, 24, "Simulate fault", T(f"{s}.Sim_Fault"))
-    objs.append(_text(P + "pump_legend", 20, 620, 260, 40, "Pump colour: grey = stopped,\ngreen = running, red = fault", 10))
+    # ---- pumps (left column) and their discharge pipes
+    pump_ys, px, pw_, ph = [130, 290, 450], 90, 120, 90
+    run_expr = []
+    for (pump, pfx, r), y in zip(pumps, pump_ys):
+        n = P + _safe(pump["name"])
+        run, fault = pfx + r["Running"], pfx + r["Fault"]
+        run_expr.append(f"'{run}'")
+        o.append(_pipe(n + "_pipe", [(px + pw_ - 4, y + 34), (420, y + 34)], f"'{run}'"))
+        o.append(_symbol(n + "_sym", "pump", px, y, pw_, ph,
+                         analog_color={"prop": "ForeColor", "expr": f"'{fault}'*2+'{run}'",
+                                       "ranges": [[0, C["equip"]], [1, C["green"]]], "else": C["red"]}))
+        o.append(_text(n + "_name", px, y + ph + 2, pw_, 20, pump["name"], 12, True, center=True))
+        o.append(_hotspot(n + "_hot", px, y, pw_, ph + 22, f"Pump {pump['name']}", "GEN_Pump_Popup.pdl", pfx,
+                          f"Pump {pump['name']}: click to operate", at=(px + pw_ + 20, max(60, y - 40))))
 
-    # ---- header + inlet into the tank top; blue when any pump runs
-    any_run = "+".join(f"'{t}'" for t in run_tags)
-    objs.append(_pipe(P + "header", [(380, pump_ys[-1] + 38), (380, 100), (480, 100), (480, 140)],
-                      {"analog_color": {"prop": "BorderColor", "expr": any_run, "ranges": [[0, C["pipe_off"]]], "else": C["water"]}}))
+    # ---- header + inlet
+    tx, ty, tw, th = 520, 190, 220, 330
+    o.append(_pipe(P + "header", [(420, pump_ys[-1] + 34), (420, 120), (tx + 60, 120), (tx + 60, ty + 12)], "+".join(run_expr)))
 
-    # ---- tank with live level
-    tx, ty, tw, th = 440, 140, 200, 460
+    # ---- tank with level, setpoint ticks, agitator
     tank, lvl = spec["tank"], T(spec["tank"]["level"])
-    objs.append(_obj(P + "tank_shell", "HMIRectangle", tx, ty, tw, th, props={"BackColor": C["shell"], "BorderWidth": 3}))
-    objs.append(_obj(P + "tank_fill", "HMIRectangle", tx + 3, ty + 3, tw - 6, th - 6,
-                     props={"BackColor": C["water"], "BorderWidth": 0, "Filling": True, "FillingDirection": 0},
-                     link={"prop": "FillingIndex", "tag": lvl}))
+    o.append(_symbol(P + "tank", "tank", tx, ty, tw, th))
+    o.append(_obj(P + "tank_level", "HMIRectangle", tx + 16, ty + 22, tw - 32, th - 44, flat=True,
+                  props={"BackColor": C["water"], "BorderWidth": 0, "Filling": True, "FillingDirection": 0,
+                         "FillStyle": 0, "Transparency": 25},
+                  link={"prop": "FillingIndex", "tag": lvl}))
+    inner_top, inner_h = ty + 22, th - 44
     for pct, label in tank["marks"]:
-        my = ty + round(th * (1 - pct / 100))
-        objs.append(_line(P + f"mark_{pct}", [(tx + tw, my), (tx + tw + 18, my)], C["dark"], 2))
-        objs.append(_text(P + f"mark_{pct}_t", tx + tw + 22, my - 10, 150, 20, label, 10))
-    objs.append(_text(P + "tank_name", tx, ty + th + 6, tw, 22, tank["name"], 12, True))
-    objs.append(_text(P + "level_lbl", tx, ty + th + 32, 60, 24, "Level"))
-    objs.append(_obj(P + "level_io", "HMIIOField", tx + 60, ty + th + 30, 90, 26,
-                     props={"BoxType": 0, "OutputFormat": "0.0", "FontSize": 12, "FontBold": True},
-                     link={"prop": "OutputValue", "tag": lvl}))
-    objs.append(_text(P + "level_unit", tx + 155, ty + th + 32, 40, 24, tank["unit"]))
-
-    # ---- agitator: motor + shaft + blades, green while the sequence is in the mixing step
+        my = inner_top + round(inner_h * (1 - pct / 100))
+        o.append(_rect(P + f"mark_{pct}", tx + tw - 4, my, 14, 2, C["dim"]))
+        o.append(_text(P + f"mark_{pct}_t", tx + tw + 14, my - 9, 150, 18, label, 9, color=C["dim"]))
     st, on_step = T(tank["agitator_step_tag"]), tank["agitator_on_step"]
-    mix = {"prop": "BackColor", "expr": f"'{st}'",
-           "ranges": [[on_step - 0.5, C["grey"]], [on_step + 0.5, C["green"]]], "else": C["grey"]}
-    objs.append(_line(P + "agit_shaft", [(560, 130), (560, 500)], C["dark"], 4))
-    objs.append(_obj(P + "agit_motor", "HMIRectangle", 540, 96, 40, 36, props={"BorderWidth": 2}, analog_color=dict(mix)))
-    objs.append(_text(P + "agit_m", 540, 102, 40, 24, "M", 13, True))
-    objs.append(_obj(P + "agit_blade", "HMIEllipse", 515, 494, 90, 18, props={"BorderWidth": 2}, analog_color=dict(mix)))
+    o.append(_symbol(P + "mixer", "mixer", tx + tw // 2 - 45, ty - 90, 90, 230,
+                     analog_color={"prop": "ForeColor", "expr": f"'{st}'",
+                                   "ranges": [[on_step - 0.5, C["equip"]], [on_step + 0.5, C["green"]]], "else": C["equip"]}))
+    o.append(_text(P + "tank_name", tx, ty + th + 6, tw - 70, 22, tank["name"], 12, True, center=True))
+    o.append(_rect(P + "level_box", tx + tw // 2 - 70, ty + th // 2 - 4, 140, 40, C["card"], C["edge"]))
+    o.append(_obj(P + "level_io", "HMIIOField", tx + tw // 2 - 64, ty + th // 2, 92, 32, flat=True,
+                  props={"BoxType": 0, "OutputFormat": "0.0", "FontSize": 18, "FontBold": True,
+                         "FillStyle": TRANSPARENT, "BorderWidth": 0, "AlignmentLeft": 2},
+                  link={"prop": "OutputValue", "tag": lvl}))
+    o.append(_text(P + "level_unit", tx + tw // 2 + 30, ty + th // 2 + 4, 36, 28, tank["unit"], 16, True))
 
-    # ---- drain: tank bottom -> valve V1 -> out
+    # ---- drain line with valve
     v = spec["valve"]
     vstate = T(v["state"])
-    flow = {"bool_color": {"prop": "BorderColor", "tag": vstate, "on": C["water"], "off": C["pipe_off"]}}
-    objs.append(_pipe(P + "drain_in", [(540, ty + th), (540, 690), (600, 690)], dict(flow)))
-    objs.append(_line(P + "valve_body", [(600, 675), (640, 705), (640, 675), (600, 705), (600, 675)], C["dark"], 3,
-                      bool_color={"prop": "BorderColor", "tag": vstate, "on": C["green"], "off": C["dark"]}))
-    objs.append(_line(P + "valve_stem", [(620, 690), (620, 662)], C["dark"], 2))
-    objs.append(_obj(P + "valve_act", "HMIRectangle", 608, 648, 24, 14, props={"BorderWidth": 2},
-                     bool_color={"prop": "BackColor", "tag": vstate, "on": C["green"], "off": C["grey"]}))
-    objs.append(_pipe(P + "drain_out", [(640, 690), (780, 690)], dict(flow)))
-    objs.append(_text(P + "drain_txt", 700, 700, 120, 20, "to process", 10))
-    objs.append(_text(P + "valve_name", 650, 640, 200, 20, v["name"], 10, True))
-    objs += _toggle(P + "valve_man", 650, 730, 190, 26, "Valve manual", T(v["manual_cmd"]))
+    dy = 640
+    o.append(_pipe(P + "drain_in", [(tx + tw - 40, ty + th - 6), (tx + tw - 40, dy), (800, dy)], f"'{vstate}'"))
+    o.append(_pipe(P + "drain_out", [(870, dy), (930, dy)], f"'{vstate}'"))
+    o.append(_symbol(P + "valve", "valve", 796, dy - 28, 78, 50,
+                     bool_color={"prop": "ForeColor", "tag": vstate, "on": C["green"], "off": C["equip"]}))
+    o.append(_text(P + "valve_name", 780, dy + 26, 110, 20, v["name"], 12, True, center=True))
+    o.append(_text(P + "drain_to", 860, dy + 10, 90, 18, "to process", 9, color=C["dim"], center=True))
+    o.append(_hotspot(P + "valve_hot", 790, dy - 32, 92, 80, f"Valve {v['name']}", "GEN_Valve_Popup.pdl", "",
+                      f"Valve {v['name']}: click to operate", at=(690, dy - 250)))
 
-    # ---- right side: mode, sequence, alarms
-    x0, w0 = 850, 400
+    # ---- right column: mode, sequence, alarms
+    x0, cw = 990, 270
     m = spec["mode"]
-    objs += _panel(P + "mode", x0, 60, w0, 140, "Mode")
-    objs += _toggle(P + "auto", x0 + 15, 96, 220, 28, "Auto mode", T(m["auto"]))
-    objs += [_text(P + "auto_p_t", x0 + 15, 134, 230, 24, "Auto: pumps command"), _lamp(P + "auto_p", x0 + 250, 134, 22, T(m["auto_pumps"])),
-             _text(P + "auto_v_t", x0 + 15, 164, 230, 24, "Auto: valve command"), _lamp(P + "auto_v", x0 + 250, 164, 22, T(m["auto_valve"]))]
+    auto = T(m["auto"])
+    o += _card(P + "mode", x0, 64, cw, 130, "Mode")
+    o.append(_button(P + "auto_btn", x0 + 12, 98, 150, 32, "Auto ON / OFF",
+                     {"OnClick": f'Dim t : Set t = HMIRuntime.Tags("{auto}") : t.Read : t.Write Abs(Not CBool(t.Value))'}))
+    o.append(_lamp(P + "auto_lamp", x0 + 172, 104, 20, auto, C["green"]))
+    o.append(_text(P + "auto_t", x0 + 198, 104, 70, 20, "AUTO", 11, True))
+    o += [_lamp(P + "auto_p", x0 + 14, 142, 14, T(m["auto_pumps"]), C["green"]),
+          _text(P + "auto_p_t", x0 + 34, 139, 220, 20, "Sequence runs pumps", 10, color=C["dim"]),
+          _lamp(P + "auto_v", x0 + 14, 166, 14, T(m["auto_valve"]), C["green"]),
+          _text(P + "auto_v_t", x0 + 34, 163, 220, 20, "Sequence opens valve", 10, color=C["dim"])]
 
     seq = spec["sequence"]
     stag = T(seq["tag"])
-    objs += _panel(P + "seq", x0, 215, w0, 130, f"Sequence (step {', '.join(f'{i}={s}' for i, s in enumerate(seq['states']))})")
-    bw = (w0 - 30 - 6 * (len(seq["states"]) - 1)) // len(seq["states"])
+    o += _card(P + "seq", x0, 210, cw, 74 + 30 * len(seq["states"]), "Sequence")
     for i, state in enumerate(seq["states"]):
-        bx = x0 + 15 + i * (bw + 6)
-        objs.append(_obj(P + f"seq_{i}", "HMIRectangle", bx, 255, bw, 40, props={"BorderWidth": 1},
-                         analog_color={"prop": "BackColor", "expr": f"'{stag}'",
-                                       "ranges": [[i - 0.5, C["shell"]], [i + 0.5, C["amber"]]], "else": C["shell"]}))
-        objs.append(_text(P + f"seq_{i}_t", bx, 263, bw, 24, state, 11, True, props_align=True))
-    objs += [_text(P + "step_lbl", x0 + 15, 308, 80, 24, "Step"),
-             _obj(P + "step_io", "HMIIOField", x0 + 95, 306, 80, 26, props={"BoxType": 0, "OutputFormat": "0"},
-                  link={"prop": "OutputValue", "tag": stag})]
+        sy = 244 + i * 30
+        o.append(_rect(P + f"seq_{i}", x0 + 12, sy, cw - 24, 26, C["card"], C["edge"],
+                       analog_color={"prop": "BackColor", "expr": f"'{stag}'",
+                                     "ranges": [[i - 0.5, C["card"]], [i + 0.5, C["amber"]]], "else": C["card"]}))
+        o.append(_text(P + f"seq_{i}_t", x0 + 22, sy + 3, cw - 44, 20, f"{i}  {state}", 11, True))
+    o.append(_text(P + "step_t", x0 + 12, 248 + 30 * len(seq["states"]), 120, 20, "Step number", 10, color=C["dim"]))
+    o.append(_obj(P + "step_io", "HMIIOField", x0 + 130, 246 + 30 * len(seq["states"]), 60, 24,
+                  props={"BoxType": 0, "OutputFormat": "0"}, link={"prop": "OutputValue", "tag": stag}))
 
     al = spec["alarms"]
     atag = T(al["tag"])
-    objs += _panel(P + "alarms", x0, 360, w0, 50 + 32 * len(al["bits"]), f"Alarms ({al['tag']})")
+    ay0 = 300 + 30 * len(seq["states"])
+    o += _card(P + "alarms", x0, ay0, cw, 44 + 26 * len(al["bits"]), "Alarms")
     for bit, text in enumerate(al["bits"]):
-        ay = 398 + bit * 32
-        objs.append(_obj(P + f"alarm_{bit}", "HMICircle", x0 + 15, ay, 22, 22, props={"Radius": 11},
-                         bit_color={"prop": "BackColor", "tag": atag, "bit": bit, "on": C["red"], "off": C["grey"]}))
-        objs.append(_text(P + f"alarm_{bit}_t", x0 + 48, ay, w0 - 60, 24, f"bit {bit}: {text}"))
+        ay = ay0 + 36 + bit * 26
+        o.append(_rect(P + f"alarm_{bit}", x0 + 12, ay + 3, 14, 14, C["card"], C["edge"],
+                       bit_color={"prop": "BackColor", "tag": atag, "bit": bit, "on": C["red"], "off": C["card"]}))
+        o.append(_text(P + f"alarm_{bit}_t", x0 + 34, ay, cw - 46, 20, text, 10, color=C["dim"],
+                       bit_color={"prop": "ForeColor", "tag": atag, "bit": bit, "on": C["red"], "off": C["dim"]}))
 
-    for o in objs:                      # centred labels inside the sequence boxes
-        if o.pop("props_align", False):
-            o["props"].update({"AlignmentLeft": 1, "AlignmentTop": 1})
-    return {"op": "write_screen", "screen": spec["screen"], "width": 1280, "height": 800, "objects": objs}
+    o.append(_text(P + "hint", 16, H - 28, 600, 20, "Click a pump or the valve to operate it.", 10, color=C["dim"]))
+    # popup window last, so it is on top
+    o.append(_obj(P + "popup", "HMIPictureWindow", 240, 520, 280, 260,      # editor spot: empty corner
+                  props={"Visible": False, "Caption": True, "CloseButton": True, "Moveable": True,
+                         "OnTop": True, "PictureName": "GEN_Pump_Popup.pdl", "TagPrefix": pumps[0][1],
+                         "CaptionText": "Pump"}))
+    overview = {"op": "write_screen", "screen": spec["screen"], "width": W, "height": H, "objects": o}
+
+    # ---- pump popup: relative tag names, the picture window supplies the prefix (P1_, P2_, P3_)
+    q = "GEN_PP_"
+    pp = [_rect(q + "bg", 0, 0, 280, 230, C["card"]),
+          _lamp(q + "run", 16, 14, 18, rel["Running"], C["green"]), _text(q + "run_t", 42, 13, 90, 20, "Running", 11, True),
+          _lamp(q + "flt", 140, 14, 18, rel["Fault"], C["red"]), _text(q + "flt_t", 166, 13, 90, 20, "Fault", 11, True),
+          _button(q + "start", 16, 50, 120, 36, "Start", {"OnLButtonDown": _write_code(rel["Start"], "1"),
+                                                         "OnLButtonUp": _write_code(rel["Start"], "0")}),
+          _button(q + "stop", 144, 50, 120, 36, "Stop", {"OnLButtonDown": _write_code(rel["Stop"], "1"),
+                                                        "OnLButtonUp": _write_code(rel["Stop"], "0")}),
+          _button(q + "reset", 16, 96, 248, 32, "Reset fault", {"OnLButtonDown": _write_code(rel["Reset"], "1"),
+                                                               "OnLButtonUp": _write_code(rel["Reset"], "0")}),
+          _rect(q + "sep", 16, 142, 248, 1, C["edge"]),
+          _text(q + "sim_t", 16, 152, 200, 18, "Commissioning / test", 9, color=C["dim"]),
+          _button(q + "sim", 16, 174, 210, 32, "Simulate fault ON/OFF",
+                  {"OnClick": _write_code(rel["Sim_Fault"], "Abs(Not CBool(t.Value))")}),
+          _lamp(q + "sim_lamp", 238, 181, 18, rel["Sim_Fault"], C["amber"])]
+    pump_popup = {"op": "write_screen", "screen": "GEN_Pump_Popup.pdl", "width": 280, "height": 230, "objects": pp,
+                  "relative_tags": sorted(set(rel.values())), "prefixes": [p for _, p, _ in pumps]}
+
+    # ---- valve popup: absolute tags (opened with an empty prefix)
+    man = T(v["manual_cmd"])
+    vp = [_rect("GEN_VP_bg", 0, 0, 280, 170, C["card"]),
+          _lamp("GEN_VP_open", 16, 14, 18, vstate, C["green"]), _text("GEN_VP_open_t", 42, 13, 200, 20, "Valve open (output)", 11, True),
+          _text("GEN_VP_note", 16, 44, 250, 36, "In AUTO the sequence drives the valve;\nthe manual command applies in MANUAL.", 9, color=C["dim"]),
+          _button("GEN_VP_man", 16, 90, 210, 34, "Manual open / close",
+                  {"OnClick": f'Dim t : Set t = HMIRuntime.Tags("{man}") : t.Read : t.Write Abs(Not CBool(t.Value))'}),
+          _lamp("GEN_VP_man_lamp", 238, 98, 18, man, C["green"]),
+          _lamp("GEN_VP_auto", 16, 138, 14, T(m["auto_valve"]), C["green"]),
+          _text("GEN_VP_auto_t", 38, 135, 220, 20, "Sequence opens valve", 10, color=C["dim"])]
+    valve_popup = {"op": "write_screen", "screen": "GEN_Valve_Popup.pdl", "width": 280, "height": 170, "objects": vp}
+    return [overview, pump_popup, valve_popup]
