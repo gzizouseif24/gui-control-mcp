@@ -264,9 +264,7 @@ def _apply_dynamics(obj, o: dict) -> None:
         prop.CreateDynamic(4, ac["expr"])
         dyn = prop.Dynamic
         dyn.ResultType = 1                    # hmiResultTypeAnalog
-        infos = dyn.AnalogResultInfos
-        for i in range(infos.Count, 0, -1):   # a new dynamic comes with a default range
-            infos.Item(i).Delete()
+        # (a new dynamic already holds one entry: the Else case. It cannot be deleted.)
         for range_to, value in ac["ranges"]:
             dyn.AnalogResultInfos.Add(range_to, value)
         dyn.AnalogResultInfos.ElseCase = ac["else"]
