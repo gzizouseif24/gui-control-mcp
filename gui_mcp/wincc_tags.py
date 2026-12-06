@@ -83,6 +83,78 @@ def parse_sections(text: str) -> dict[str, list[dict[str, str]]]:
     return sections
 
 
+# ------------------------------------------------------------------ live project (Configuration Studio COM)
+
+# Grid column captions (English UI) -> our fields. Configuration Studio must run in English.
+_COLS = {"Name": "name", "Data type": "type", "Connection": "connection", "Group": "group", "Address": "address",
+         "Communication driver": "channel", "Channel unit": "unit", "Connection Parameters": "params"}
+
+
+def _cs_app():
+    import time
+    import win32com.client as wc
+    app = wc.Dispatch("ConfigStudio.Application")   # opens on the project open in WinCC Explorer
+    if not app.Visible:
+        app.Visible = True      # tree and grid objects only exist once the window does
+        time.sleep(4)
+    app.Editors.Item("Tag Management").Select()
+    time.sleep(2)
+    return app
+
+
+def _children(node) -> list:
+    try:
+        kids = node.Childs
+        return [kids.Item(i) for i in range(1, kids.Count + 1)]
+    except Exception:
+        return []
+
+
+def _read_tab(app, node, tab_prefix: str) -> list[dict[str, str]]:
+    """Select a tree node and one of its grid tabs; return rows keyed by column caption."""
+    import time
+    node.Select()
+    time.sleep(1.5)
+    grid = app.DataGrid
+    tabs = grid.Tabs
+    tab = next((tabs.Item(i) for i in range(1, tabs.Count + 1) if tabs.Item(i).Name.startswith(tab_prefix)), None)
+    if tab is None:
+        return []
+    tab.Select()
+    time.sleep(1.5)
+    cols = grid.Columns
+    names = [cols.Item(i).Name for i in range(1, cols.Count + 1)]
+    values = grid.UsedRange.Value or ()
+    return [{names[k]: ("" if v is None else str(v)) for k, v in enumerate(row) if k < len(names)}
+            for row in values if row and row[0]]
+
+
+def read_live() -> WinccTagDb:
+    """Read connections, groups and tags of every S7 Protocol Suite unit (MPI, TCP/IP, ...) via COM.
+
+    Read-only: only selects tree nodes and grid tabs. Shows the Configuration Studio window.
+    """
+    app = _cs_app()
+    tree = app.NavigationTree
+    roots = [tree.RootNodes.Item(i) for i in range(1, tree.RootNodes.Count + 1)]
+    suite = next((n for r in roots for n in _children(r) if n.Name == "SIMATIC S7 Protocol Suite"), None)
+    db = WinccTagDb()
+    if suite is None:
+        return db
+    for unit in _children(suite):
+        if not _children(unit):
+            continue   # no connection on this unit
+        for r in _read_tab(app, unit, "Connections"):
+            db.connections.append(WinccConnection(r.get("Name", ""), r.get("Communication driver", ""),
+                                                  r.get("Channel unit", ""), r.get("Connection Parameters", "")))
+        for r in _read_tab(app, unit, "Groups"):
+            db.groups[r.get("Name", "")] = r.get("Connection", "")
+        for r in _read_tab(app, unit, "Tags"):
+            db.tags.append(WinccTag(r.get("Name", ""), r.get("Data type", ""), r.get("Connection", ""),
+                                    r.get("Group", ""), r.get("Address", "")))
+    return db
+
+
 def load_export(path: str | Path) -> WinccTagDb:
     s = parse_sections(_read_text(Path(path)))
     db = WinccTagDb()

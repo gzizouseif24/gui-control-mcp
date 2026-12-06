@@ -51,7 +51,7 @@ class WinccMapping(unittest.TestCase):
         a = {p: wincc_address(1, m) for p, m in leaves(db.members)}
         self.assertEqual(a["P1.Fault"], "DB1,D0.5")      # same form as the WinCC export
         self.assertEqual(a["Level"], "DB1,DD6")
-        self.assertEqual(a["Step"], "DB1,DW12")
+        self.assertEqual(a["Step"], "DB1,DBW12")
 
     def test_parse_address(self):
         self.assertEqual(parse_wincc_address("DB1,D0.5"), (1, 0, 5, 1))

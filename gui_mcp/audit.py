@@ -83,6 +83,9 @@ def compare(plc: Plc, tags: WinccTagDb, db_names: list[str] | None = None) -> li
         a = parse_wincc_address(t.address)
         if a and a[:3] not in plc_addrs:
             rows.append(AuditRow("", "", t.name, t.address, "orphan", "WinCC tag points to no PLC variable"))
+        elif not a and t.address:
+            rows.append(AuditRow("", "", t.name, t.address, "unchecked",
+                                 "address outside the audited DBs (I/O, marker or other DB): not compared"))
     return rows
 
 

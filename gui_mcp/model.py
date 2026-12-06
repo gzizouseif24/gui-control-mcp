@@ -167,9 +167,10 @@ WINCC_TYPES = {  # TIA type -> WinCC Classic tag type (as Configuration Studio n
     "real": "Floating-point number 32-bit IEEE 754", "lreal": "Floating-point number 64-bit IEEE 754",
 }
 
-# Address syntax of the S7 Protocol Suite, as stored by WinCC. Bit form verified from a
-# Configuration Studio export ("DB1,D0.5"); the sized forms are provisional until spike S2.
-ADDRESS_FORMATS = {"bit": "DB{db},D{byte}.{bit}", 1: "DB{db},DBB{byte}", 2: "DB{db},DW{byte}", 4: "DB{db},DD{byte}"}
+# Address syntax of the S7 Protocol Suite, as WinCC 7.4 stores it. Verified on the live project
+# (spike S2, 2026-12-06): Bool "DB1,D10.1", Int/Word "DB1,DBW12", Real "DB1,DD6".
+# Byte form "DBB" is not yet seen in a real project.
+ADDRESS_FORMATS = {"bit": "DB{db},D{byte}.{bit}", 1: "DB{db},DBB{byte}", 2: "DB{db},DBW{byte}", 4: "DB{db},DD{byte}"}
 
 
 def wincc_type(datatype: str) -> str | None:
