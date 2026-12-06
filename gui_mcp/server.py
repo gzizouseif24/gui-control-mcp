@@ -1,4 +1,4 @@
-"""MCP server (stdio) that drives Windows desktop GUIs like a human would.
+﻿"""MCP server (stdio) that drives Windows desktop GUIs like a human would.
 
 Built for TIA Portal V18 and WinCC Classic 7.4. Reads the UI through
 Windows UI Automation (pywinauto 'uia' backend), with the classic Win32
@@ -14,8 +14,10 @@ Run: .venv\\Scripts\\python.exe -m gui_mcp.server
 from __future__ import annotations
 
 import ctypes
+import functools
 import io
 import itertools
+import json
 import time
 
 # Must be set before any window coordinates are read, so that UIA rectangles,
@@ -29,15 +31,16 @@ import mss
 import psutil
 from PIL import Image as PILImage
 from pywinauto import Desktop, keyboard, mouse
-from pywinauto.uia_defines import IUIA
+from pywinauto.uia_defines import IUIA, get_elem_interface
 from pywinauto.uia_element_info import UIAElementInfo
 from pywinauto.win32_element_info import HwndElementInfo
 from pywinauto.controls.uiawrapper import UIAWrapper
 
 from mcp.server.mcpserver import Image, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from . import background as bg
-from .actionlog import SHOT_DIR, log_action, now_stamp
+from .actionlog import ROOT, SHOT_DIR, log_action, now_stamp
 from .guard import Verdict, check_combo, check_texts, normalize_combo
 
 mcp = MCPServer(
@@ -59,6 +62,41 @@ mcp = MCPServer(
 _elements: dict[str, UIAElementInfo | HwndElementInfo] = {}
 _shots: dict[str, dict] = {}
 _ids = itertools.count(1)
+
+
+def tool(fn):
+    """Register an MCP tool whose exceptions reach the model as readable messages.
+
+    The SDK hides any exception that is not a ToolError behind 'Error executing tool',
+    so wrap them: the message names the exception type and text, and it is logged.
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            log_action(fn.__name__, outcome="error", error=msg)
+            raise ToolError(msg) from e
+    return mcp.tool()(wrapper)
+
+
+# Per-application quirks (app_quirks.json, keyed by process name, reloaded on use).
+QUIRKS_FILE = ROOT / "app_quirks.json"
+
+
+def _quirk(hwnd: int | None, key: str, default=None):
+    if not hwnd:
+        return default
+    try:
+        pid = ctypes.c_ulong()
+        ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        quirks = json.loads(QUIRKS_FILE.read_text(encoding="utf-8-sig"))
+        return quirks.get(_process_name(pid.value).lower(), {}).get(key, default)
+    except (OSError, ValueError):
+        return default
 
 
 # ---------------------------------------------------------------- helpers
@@ -195,7 +233,11 @@ def _bg_activate(info, button: str, double: bool) -> str:
     w = UIAWrapper(info)
 
     def legacy():
-        w.iface_legacy_iaccessible.DoDefaultAction()
+        # pywinauto 0.6.9 has no iface_legacy_iaccessible wrapper; fetch the pattern directly.
+        acc = get_elem_interface(info.element, "LegacyIAccessible")
+        if not acc.CurrentDefaultAction:
+            raise NotImplementedError("element has no default action")
+        acc.DoDefaultAction()
 
     def select():
         w.iface_selection_item.Select()
@@ -234,7 +276,7 @@ def _resolve_element(element_id: str):
 
 # ---------------------------------------------------------------- tools
 
-@mcp.tool()
+@tool
 def list_windows(title_contains: str = "") -> list[dict]:
     """List visible top-level windows: handle, title, process, class, rectangle,
     and whether each is minimized or in the foreground (screenshot works on both in the background)."""
@@ -255,7 +297,7 @@ def list_windows(title_contains: str = "") -> list[dict]:
     return out
 
 
-@mcp.tool()
+@tool
 def focus_window(handle: int) -> str:
     """Bring a top-level window (handle from list_windows) to the foreground."""
     info = _window_info(handle)
@@ -267,7 +309,7 @@ def focus_window(handle: int) -> str:
     return f"Focused: {info.name}"
 
 
-@mcp.tool()
+@tool
 def screenshot(handle: int | None = None, max_width: int = 1600, background: bool = True) -> list:
     """Capture a window (by handle) or the whole screen.
 
@@ -322,7 +364,7 @@ def screenshot(handle: int | None = None, max_width: int = 1600, background: boo
     return [meta, Image(data=buf.getvalue(), format="png")]
 
 
-@mcp.tool()
+@tool
 def get_ui_tree(handle: int, backend: str = "uia", max_depth: int = 6, max_nodes: int = 400,
                 name_contains: str = "") -> str:
     """Dump the UI elements of a window as an indented list with element ids.
@@ -368,7 +410,7 @@ def get_ui_tree(handle: int, backend: str = "uia", max_depth: int = 6, max_nodes
     return "\n".join([head, *lines])
 
 
-@mcp.tool()
+@tool
 def click(element_id: str | None = None, x: int | None = None, y: int | None = None,
           shot_id: str | None = None, button: str = "left", double: bool = False,
           background: bool = False, confirmed: bool = False) -> str:
@@ -430,8 +472,9 @@ def click(element_id: str | None = None, x: int | None = None, y: int | None = N
             if bg.is_minimized(hwnd):
                 return ("Refused: the window is minimized, so a background point click has nothing to hit. "
                         "Use element_id with background=true, or focus_window first.")
-            child = bg.post_click(hwnd, sx, sy, button=button, double=double)
-            how = f"posted mouse messages to child window {child}"
+            mode = _quirk(hwnd, "posted_click_coords", "auto")
+            child = bg.post_click(hwnd, sx, sy, button=button, double=double, dpi_scale=(mode != "physical"))
+            how = f"posted mouse messages to child window {child} (coords {mode})"
         log_action("click", window=window, target=target, button=button, double=double,
                    background=how, **_outcome(verdict))
         return f"Clicked in background ({how}): {target} in {window!r}"
@@ -451,7 +494,7 @@ def click(element_id: str | None = None, x: int | None = None, y: int | None = N
 _SEND_KEYS_SPECIAL = set("+^%~(){}")
 
 
-@mcp.tool()
+@tool
 def type_text(text: str, element_id: str | None = None, background: bool = False) -> str:
     """Type literal text into the focused control, or into element_id (clicked first).
 
@@ -522,7 +565,7 @@ def _combo_to_send_keys(combo: str) -> str:
     return "".join(_MOD_CODES[m] for m in mods) + k
 
 
-@mcp.tool()
+@tool
 def press_keys(keys: list[str], confirmed: bool = False) -> str:
     """Press key combos in order, e.g. ["ctrl+s"], ["alt", "down", "enter"], ["f2"].
 

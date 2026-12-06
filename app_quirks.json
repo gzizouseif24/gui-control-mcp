@@ -1,0 +1,7 @@
+{
+  "_comment": "Per-process GUI quirks, keyed by lower-case process name. posted_click_coords: 'auto' (scale to logical for DPI-unaware windows) or 'physical' (send physical client pixels).",
+  "siemens.automation.portal.exe": {
+    "posted_click_coords": "physical",
+    "_why": "TIA V18 reports DPI-unaware, but its project tree hit-tests posted clicks in physical pixels (measured 2026-12-05: auto scaling hit 1 and 3 rows too high at 125%)."
+  }
+}

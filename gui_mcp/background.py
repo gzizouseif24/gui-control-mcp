@@ -229,11 +229,17 @@ def child_at(root: int, x: int, y: int) -> tuple[int, int, int]:
         hwnd = child
 
 
-def post_click(root: int, x: int, y: int, button: str = "left", double: bool = False) -> int:
-    """Post a click to the child window under screen point (x, y). Returns the target hwnd."""
+def post_click(root: int, x: int, y: int, button: str = "left", double: bool = False,
+               dpi_scale: bool = True) -> int:
+    """Post a click to the child window under screen point (x, y). Returns the target hwnd.
+
+    dpi_scale: convert to logical coordinates for DPI-unaware windows (right for plain
+    WinForms/Win32). Some apps (TIA Portal's project tree) report DPI-unaware but hit-test
+    in physical pixels: pass False for those (see app_quirks.json).
+    """
     hwnd, cx, cy = child_at(root, x, y)
     ratio = dpi_ratio(hwnd)  # DPI-unaware windows expect unscaled (logical) client coordinates
-    if abs(ratio - 1.0) > 0.01:
+    if dpi_scale and abs(ratio - 1.0) > 0.01:
         cx, cy = round(cx / ratio), round(cy / ratio)
     lp = (cy & 0xFFFF) << 16 | (cx & 0xFFFF)
     if button == "left":
